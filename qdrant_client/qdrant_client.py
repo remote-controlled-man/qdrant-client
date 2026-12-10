@@ -1,8 +1,10 @@
 import warnings
+from itertools import chain
 from typing import (
     Any,
     Awaitable,
     Callable,
+    Generator,
     Iterable,
     Mapping,
     Sequence,
@@ -15,6 +17,7 @@ from qdrant_client.client_base import QdrantBase
 from qdrant_client.common.client_warnings import show_warning_once
 from qdrant_client.common.validation import require_length, vectors_length
 from qdrant_client.conversions import common_types as types
+from qdrant_client.embed.common import INFERENCE_OBJECT_TYPES
 from qdrant_client.embed.type_inspector import Inspector
 from qdrant_client.http import ApiClient, SyncApis
 from qdrant_client.local.qdrant_local import QdrantLocal
@@ -1894,6 +1897,40 @@ class QdrantClient(QdrantFastembedMixin):
             **kwargs,
         )
 
+    def _embed_upload_stream(self, items: Iterable[Any], parallel: int) -> Iterable[Any]:
+        def delegate() -> Generator[Any, None, None]:
+            iterator = iter(items)
+            try:
+                first = next(iterator)
+            except (StopIteration, StopAsyncIteration):
+                return
+            yield first
+            yield from iterator
+
+        stream = delegate()
+        try:
+            for item in stream:
+                vector = item.vector if isinstance(item, types.PointStruct) else item
+                if isinstance(vector, dict):
+                    needs_inference = any(
+                        isinstance(value, INFERENCE_OBJECT_TYPES) for value in vector.values()
+                    )
+                else:
+                    needs_inference = isinstance(vector, INFERENCE_OBJECT_TYPES)
+                if needs_inference:
+                    yield from self._embed_models_strict(
+                        chain((item,), stream),
+                        parallel=parallel,
+                        batch_size=self.local_inference_batch_size,
+                    )
+                    return
+                yield item
+        except GeneratorExit:
+            # IDs or payloads can end before the vector stream.
+            close_stream = stream.close
+            close_stream()
+            raise
+
     def upload_points(
         self,
         collection_name: str,
@@ -1934,29 +1971,12 @@ class QdrantClient(QdrantFastembedMixin):
 
         """
 
-        def chain(*iterables: Iterable) -> Iterable:
-            for iterable in iterables:
-                yield from iterable
-
         assert len(kwargs) == 0, f"Unknown arguments: {list(kwargs.keys())}"
-
         if batch_size <= 0:
             raise ValueError(f"batch_size must be greater than 0, got {batch_size}")
 
         if not self.cloud_inference:
-            iter_points = iter(points)
-            requires_inference = False
-            try:
-                point = next(iter_points)
-                requires_inference = self._inference_inspector.inspect(point)
-                points = chain(iter([point]), iter_points)
-            except (StopIteration, StopAsyncIteration):
-                points = []
-
-            if requires_inference:
-                points = self._embed_models_strict(
-                    points, parallel=parallel, batch_size=self.local_inference_batch_size
-                )
+            points = self._embed_upload_stream(points, parallel)
 
         return self._client.upload_points(
             collection_name=collection_name,
@@ -2014,10 +2034,6 @@ class QdrantClient(QdrantFastembedMixin):
             update_mode: Allows to alter default upsert behavior, instead of inserting a point if it does not exist, or updating it if it does, can be set to insert-only or update-only strategies.
         """
 
-        def chain(*iterables: Iterable) -> Iterable:
-            for iterable in iterables:
-                yield from iterable
-
         assert len(kwargs) == 0, f"Unknown arguments: {list(kwargs.keys())}"
 
         if batch_size <= 0:
@@ -2029,21 +2045,8 @@ class QdrantClient(QdrantFastembedMixin):
             ids = require_length(ids, num_vectors, "ids")
             payload = require_length(payload, num_vectors, "payload")
 
-        if not self.cloud_inference:
-            if not isinstance(vectors, dict) and not isinstance(vectors, np.ndarray):
-                requires_inference = False
-                try:
-                    iter_vectors = iter(vectors)
-                    vector = next(iter_vectors)
-                    requires_inference = self._inference_inspector.inspect(vector)
-                    vectors = chain(iter([vector]), iter_vectors)
-                except (StopIteration, StopAsyncIteration):
-                    vectors = []
-
-                if requires_inference:
-                    vectors = self._embed_models_strict(
-                        vectors, parallel=parallel, batch_size=self.local_inference_batch_size
-                    )
+        if not self.cloud_inference and not isinstance(vectors, (dict, np.ndarray)):
+            vectors = self._embed_upload_stream(vectors, parallel)
 
         return self._client.upload_collection(
             collection_name=collection_name,
